@@ -7,9 +7,17 @@
 #include <deep_ep/layout/bucket/workspace.hpp>
 #include <deep_ep/layout/common/context.hpp>
 
+#ifdef EP_AICORE
+#include <comm_api/aicore/asccomm_work_queue/asccomm_work_queue.h>
+#endif
+
 namespace deep_ep {
 
 #ifdef EP_AICORE
+// The forwarding rank may read the entire prefix as soon as the marker lands.
+// Preserve strong placement on the notifying WRITE without draining between chunks.
+inline constexpr asc::wqe_config kAllGatherNotify{.odr = 6U, .fence = 1U, .cqe = 1U};
+
 // Push bytes [byte_begin, byte_end) of the selected shard to every peer in the given jetty group.
 // With a marker, publish the absolute end after reaching the progress threshold or finishing the range.
 template <int kNumRanks, int kNumJetties, int64_t kNumTimeoutCycles>
@@ -22,17 +30,20 @@ __aicore__ __forceinline__ void all_gather_send_bytes(
     EP_STATIC_ASSERT(kNumRanks == 1 or (kNumJetties > 0 and kNumJetties < kNumRanks));
     const auto block_idx = static_cast<int>(AscendC::GetBlockIdx());
     const auto num_blocks = static_cast<int>(AscendC::GetBlockNum());
-    alignas(alignof(handle::HcommPeerInfo)) __ubuf__ uint8_t peer_info[sizeof(handle::HcommPeerInfo)];
-    alignas(alignof(handle::HcommJettyInfo)) __ubuf__ uint8_t jetty_info[sizeof(handle::HcommJettyInfo)];
-    alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[handle::HcommJetty::kNumMaxSQEBytes];
+    using peer_entity = asc::urma_jetty<>::peer_info::peer_entity;
+    using queue_info = asc::urma_jetty<>::work_queue;
+    alignas(peer_entity) __ubuf__ uint8_t peer_info[sizeof(peer_entity)];
+    alignas(queue_info) __ubuf__ uint8_t jetty_info[sizeof(queue_info)];
+    alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[2 * 64];
+    auto* channels = reinterpret_cast<GM_ADDR>(jetties);
 
     for (int jetty_idx = block_idx; jetty_idx < kNumJetties; jetty_idx += num_blocks) {
-        handle::HcommJetty hcomm(reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(jetty_info), ub_sqe, jetties, jetty_idx,
-                                 error_status);
+        asc::urma_jetty<> jetty(reinterpret_cast<__ubuf__ queue_info*>(jetty_info), channels, jetty_idx);
+        jetty.set_wqe_buff(ub_sqe, EVENT_ID0);
         for (int rank_offset = jetty_idx + 1; rank_offset < kNumRanks; rank_offset += kNumJetties) {
             const auto dst_rank_idx = (rank_idx + rank_offset) % kNumRanks;
             const auto peer_idx = dst_rank_idx < rank_idx ? dst_rank_idx : dst_rank_idx - 1;
-            const handle::HcommPeer peer(reinterpret_cast<__ubuf__ handle::HcommPeerInfo*>(peer_info), jetties, peer_idx);
+            const asc::urma_jetty<>::peer_info peer(reinterpret_cast<__ubuf__ peer_entity*>(peer_info), channels, peer_idx);
             int64_t published_end = byte_begin;
             int64_t bucket_begin = 0;
             bool has_uncommitted = false;
@@ -46,23 +57,33 @@ __aicore__ __forceinline__ void all_gather_send_bytes(
                 for (int64_t offset = in_begin; offset < in_end; offset += kNumAllGatherProgressBytes) {
                     const auto write_bytes = math::min<int64_t>(kNumAllGatherProgressBytes, in_end - offset);
                     const auto shard_end = bucket_begin + offset + write_bytes;
+                    auto* local = dst + offset;
+                    const auto target_offset = reinterpret_cast<uint64_t>(local) - reinterpret_cast<uint64_t>(local_base);
+                    EP_DEVICE_ASSERT(target_offset <= peer.entity->remote_buffer_size and
+                                     write_bytes <= peer.entity->remote_buffer_size - target_offset);
+                    const auto target = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + target_offset);
                     // Publish after at least kNumAllGatherProgressBytes of progress, or at the end.
                     if (landed_marker != nullptr and
                         (shard_end == byte_end or shard_end - published_end >= kNumAllGatherProgressBytes)) {
-                        hcomm.template post_write<kNumTimeoutCycles, false, true, true, true>(
-                            peer, local_base, dst + offset, dst + offset, write_bytes, landed_marker, shard_end);
+                        const auto marker_offset = reinterpret_cast<uint64_t>(landed_marker) - reinterpret_cast<uint64_t>(local_base);
+                        EP_DEVICE_ASSERT(marker_offset <= peer.entity->remote_buffer_size and
+                                         sizeof(*landed_marker) <= peer.entity->remote_buffer_size - marker_offset);
+                        const auto marker = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + marker_offset);
+                        if (jetty.template write_with_notify_nbi<true, kAllGatherNotify>(
+                                peer, target, local, write_bytes, marker, shard_end) != 0)
+                            record_error_and_trap(error_status, layout::kCQEError);
                         published_end = shard_end;
                         has_uncommitted = false;
                     } else {
-                        hcomm.template put<kNumTimeoutCycles, false, false>(
-                            peer, local_base, dst + offset, dst + offset, write_bytes);
+                        if (jetty.template write_nbi<false>(peer, target, local, write_bytes) != 0)
+                            record_error_and_trap(error_status, layout::kCQEError);
                         has_uncommitted = true;
                     }
                 }
                 bucket_begin += num_bytes;
             }
             if (has_uncommitted)
-                hcomm.ring_doorbell();
+                jetty.ring_doorbell();
         }
     }
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <comm_api/aicore/asccomm_work_queue/asccomm_work_queue.h>
+
 #include <simt_api/asc_simt.h>
 
 #include <deep_ep/common/utils.hpp>
@@ -40,25 +42,46 @@ __global__ __vector__ void lb_prefetch_weights_issue_impl(
         signals, *device_context, block_idx, rank_idx);
 
     // One private queue per AIV.
-    handle::HcommJetty jetty(&ub.jetty_info, ub.ub_sqe,
-                             kNumRanks > 1 ? device_context->scaleup_jetties : nullptr, block_idx,
-                             error_status);
+    const auto channels = reinterpret_cast<GM_ADDR>(device_context->scaleup_jetties);
+    auto jetty = [&]() __aicore__ {
+        if constexpr (kNumRanks > 1) {
+            return asc::urma_jetty<>(&ub.jetty_info, channels, block_idx);
+        } else {
+            return nullptr;
+        }
+    }();
+    if constexpr (kNumRanks > 1)
+        jetty.set_wqe_buff(ub.ub_sqe, EVENT_ID0);
+
+    // Initialize each remote peer once in UB and reuse its local handle across chunks.
+    // For trivially copyable peer_t, memcpy saves the object representation and
+    // bit_cast recovers the same value without assuming a live peer_t in the byte array.
+    // Bisheng -O2 disassembly (dav-3510, 16 ranks) shows no extra copy versus direct assignment.
+    using peer_t = asc::urma_jetty<>::peer_info;
+    alignas(peer_t) uint8_t peers[kNumRanks][sizeof(peer_t)];
     #pragma unroll 1
-    for (int dst_rank_idx = 0; dst_rank_idx < kNumRanks; ++ dst_rank_idx)
-        if (dst_rank_idx != rank_idx)
-            handle::HcommPeer(&ub.peer_infos[dst_rank_idx], device_context->scaleup_jetties, dst_rank_idx < rank_idx ? dst_rank_idx : dst_rank_idx - 1);
+    for (int dst_rank_idx = 0; dst_rank_idx < kNumRanks; ++ dst_rank_idx) {
+        if (dst_rank_idx != rank_idx) {
+            const peer_t peer(&ub.peer_infos[dst_rank_idx], channels, dst_rank_idx < rank_idx ? dst_rank_idx : dst_rank_idx - 1);
+            __builtin_memcpy(peers[dst_rank_idx], &peer, sizeof(peer));
+        }
+    }
     layout::EPWeightIterator<kNumWeights, kNumWriteBytes> iterator(ub, weights.weights, block_idx, num_blocks);
     while (iterator.next()) {
         if (iterator.dst_rank_idx == rank_idx) {
             block_copy(static_cast<__gm__ uint8_t*>(iterator.src_ptr), static_cast<__gm__ uint8_t*>(iterator.dst_ptr),
                        iterator.num_chunk_bytes, 0, 1);
-        } else {
-            const handle::HcommPeer peer(&ub.peer_infos[iterator.dst_rank_idx]);
-            jetty.template put<kNumTimeoutCycles>(peer, workspace, iterator.dst_ptr, iterator.src_ptr, iterator.num_chunk_bytes);
+        } else if constexpr (kNumRanks > 1) {
+            const auto peer = __builtin_bit_cast(peer_t, peers[iterator.dst_rank_idx]);
+            const auto offset = reinterpret_cast<uint64_t>(iterator.dst_ptr) - reinterpret_cast<uint64_t>(workspace);
+            EP_DEVICE_ASSERT(offset <= peer.entity->remote_buffer_size and
+                             iterator.num_chunk_bytes <= peer.entity->remote_buffer_size - offset);
+            const auto dst = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + offset);
+            if (jetty.template write_nbi<>(peer, dst, reinterpret_cast<GM_ADDR>(iterator.src_ptr),
+                                           iterator.num_chunk_bytes) != 0)
+                record_error_and_trap(error_status, layout::kCQEError);
         }
     }
-    if constexpr (kNumRanks > 1)
-        jetty.template align_sq<kNumTimeoutCycles>();
 }
 
 }  // namespace deep_ep

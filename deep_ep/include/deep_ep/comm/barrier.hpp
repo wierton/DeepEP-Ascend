@@ -13,7 +13,7 @@
 #else
 #include <deep_ep/common/simt.hpp>
 #ifdef __CCE__
-#include <deep_ep/comm/handle.hpp>
+#include <comm_api/aicore/asccomm_work_queue/asccomm_work_queue.h>
 
 #include <kernel_operator.h>
 #include <simt_api/asc_simt.h>
@@ -179,25 +179,36 @@ __aicore__ __forceinline__ void scaleout_barrier_wo_local_sync(
     if (scaleout_vec_core_idx >= num_scaleout_vec_cores or scaleout_vec_core_idx >= num_peers)
         return;
 
-    alignas(8) __ubuf__ uint8_t ub_jetty_info[sizeof(handle::HcommJettyInfo)];
-    alignas(8) __ubuf__ uint8_t ub_peer_info[sizeof(handle::HcommPeerInfo)];
-    alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[handle::HcommJetty::kNumMaxSQEBytes];
-    handle::HcommJetty jetty(reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(ub_jetty_info), ub_sqe,
-                             device_context.scaleout_jetties, scaleout_vec_core_idx, error_status);
+    using peer_entity = asc::urma_jetty<>::peer_info::peer_entity;
+    using queue_info = asc::urma_jetty<>::work_queue;
+    alignas(queue_info) __ubuf__ uint8_t ub_jetty_info[sizeof(queue_info)];
+    alignas(peer_entity) __ubuf__ uint8_t ub_peer_info[sizeof(peer_entity)];
+    // SIMD staging requires two WQEBBs; this storage is not SIMT batch state.
+    alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[2 * 64];
+    auto* channels = reinterpret_cast<GM_ADDR>(device_context.scaleout_jetties);
+    asc::urma_jetty<> jetty(reinterpret_cast<__ubuf__ queue_info*>(ub_jetty_info), channels, scaleout_vec_core_idx);
+    jetty.set_wqe_buff(ub_sqe, EVENT_ID0);
 
     for (int peer_idx = scaleout_vec_core_idx; peer_idx < num_peers; peer_idx += num_scaleout_vec_cores) {
         // The channel table keeps non-self peers in order; every peer owns one phase slot.
-        const handle::HcommPeer peer(reinterpret_cast<__ubuf__ handle::HcommPeerInfo*>(ub_peer_info),
-                                     device_context.scaleout_jetties, peer_idx);
-        jetty.template post_write<kNumTimeoutCycles, false, false, false, false, true, int64_t>(
-            peer, local_base, &signals.scaleout_barrier_slots[phase][scaleout_rank_idx].value,
-            nullptr, sizeof(epoch), nullptr, 0, kWaitCompletion, epoch);
+        const asc::urma_jetty<>::peer_info peer(reinterpret_cast<__ubuf__ peer_entity*>(ub_peer_info), channels, peer_idx);
+        // Reuse the registered region loaded by SDK peer initialization for symmetric address translation.
+        const auto offset = reinterpret_cast<uint64_t>(&signals.scaleout_barrier_slots[phase][scaleout_rank_idx].value)
+                          - reinterpret_cast<uint64_t>(local_base);
+        EP_DEVICE_ASSERT(offset <= peer.entity->remote_buffer_size and
+                         sizeof(epoch) <= peer.entity->remote_buffer_size - offset);
+        auto* dst = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + offset);
+        // Stage inline epoch writes to the remote barrier slots, then publish them together.
+        if (jetty.template write_value_nbi<int64_t, false>(peer, dst, epoch) != 0)
+            record_error_and_trap(error_status, layout::kCQEError);
     }
     jetty.ring_doorbell();
 
     // Before destroy, wait until this AIV's own writes have completed with CQEs.
-    if constexpr (kWaitCompletion)
-        jetty.template drain<kNumTimeoutCycles>();
+    if constexpr (kWaitCompletion) {
+        if (jetty.template drain<kNumTimeoutCycles>() != 0)
+            record_error_and_trap(error_status, layout::kCQEError);
+    }
 
     // Each worker waits only for the peers it wrote to, reading their phase slots.
     for (int peer_idx = scaleout_vec_core_idx; peer_idx < num_peers; peer_idx += num_scaleout_vec_cores) {
@@ -244,23 +255,27 @@ __aicore__ __forceinline__ void barrier(
         AscendC::SyncAll<true>();
 
     if constexpr (kDrainJetties) {
+        using jetty_info_t = asc::urma_jetty<>::work_queue;
+        // Drain runs before the caller fills its UB workspace or after its last use.
+        // Reuse bytes [8, 96); a static UB allocation would add to the kernel launch budget.
+        constexpr auto kDrainUbOffset = alignof(jetty_info_t);
+        static_assert(kDrainUbOffset + sizeof(jetty_info_t) <= 96);
+        auto* info = reinterpret_cast<__ubuf__ jetty_info_t*>(kDrainUbOffset);
         // Distribute scalar jetty drains across all AIVs.
         if constexpr (kNumScaleupRanks > 1) {
             for (int jetty_idx = vec_core_idx; jetty_idx < kNumScaleupJetties; jetty_idx += kNumVecCores) {
-                handle::HcommJetty scaleup_jetty(
-                    reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(0),
-                    nullptr,
-                    device_context.scaleup_jetties, jetty_idx, error_status);
-                scaleup_jetty.template drain<kNumTimeoutCycles>();
+                asc::urma_jetty<> scaleup_jetty(
+                    info, reinterpret_cast<GM_ADDR>(device_context.scaleup_jetties), jetty_idx);
+                if (scaleup_jetty.template drain<kNumTimeoutCycles>() != 0)
+                    record_error_and_trap(error_status, layout::kCQEError);
             }
         }
         if constexpr (kNumScaleoutRanks > 1) {
             for (int jetty_idx = vec_core_idx; jetty_idx < kNumScaleoutJetties; jetty_idx += kNumVecCores) {
-                handle::HcommJetty scaleout_jetty(
-                    reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(0),
-                    nullptr,
-                    device_context.scaleout_jetties, jetty_idx, error_status);
-                scaleout_jetty.template drain<kNumTimeoutCycles>();
+                asc::urma_jetty<> scaleout_jetty(
+                    info, reinterpret_cast<GM_ADDR>(device_context.scaleout_jetties), jetty_idx);
+                if (scaleout_jetty.template drain<kNumTimeoutCycles>() != 0)
+                    record_error_and_trap(error_status, layout::kCQEError);
             }
         }
     }
