@@ -5,6 +5,7 @@
 
 #ifdef __CCE__
 #include <deep_ep/comm/handle.hpp>
+#include <deep_ep/common/error.hpp>
 #include <deep_ep/common/simt.hpp>
 #include <simt_api/device_sync_functions.h>
 #endif
@@ -25,13 +26,15 @@ static constexpr int kNumLBUbBytes = 64 * 1024;
 struct alignas(kNumUbAlignmentBytes) EPLBUBLayout {
     static constexpr int kNumBytes = kNumLBUbBytes;
     static constexpr int kNumMaxWarps = 32;
+    using PeerEntity = asc::urma_jetty<>::peer_info::peer_entity;
+    using QueueInfo = asc::urma_jetty<>::work_queue;
     static constexpr int kNumMaxTasks =
-        (kNumBytes - math::align<int>(kNumMaxEPRanks * sizeof(handle::HcommPeerInfo) + sizeof(handle::HcommJettyInfo), kNumUbAlignmentBytes) -
-         handle::HcommJetty::kNumMaxSQEBytes - (kNumMaxWarps + 1) * sizeof(int)) / sizeof(EPLBTask);
+        (kNumBytes - math::align<int>(kNumMaxEPRanks * sizeof(PeerEntity) + sizeof(QueueInfo), kNumUbAlignmentBytes) -
+         handle::kMinJettyStagingBytes - (kNumMaxWarps + 1) * sizeof(int)) / sizeof(EPLBTask);
 
-    handle::HcommPeerInfo peer_infos[kNumMaxEPRanks];
-    handle::HcommJettyInfo jetty_info;
-    alignas(kNumUbAlignmentBytes) uint8_t ub_sqe[handle::HcommJetty::kNumMaxSQEBytes];
+    PeerEntity peer_infos[kNumMaxEPRanks];
+    QueueInfo jetty_info;
+    alignas(kNumUbAlignmentBytes) uint8_t ub_sqe[handle::kMinJettyStagingBytes];
     int warp_counts[kNumMaxWarps];
     int num_tasks;
     EPLBTask tasks[kNumMaxTasks];
