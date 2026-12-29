@@ -3,6 +3,7 @@
 #include <climits>
 
 #include <kernel_operator.h>
+#include <comm_api/aicore/asccomm_work_queue/asccomm_work_queue_simt.h>
 #include <simt_api/asc_simt.h>
 #include <c_api/sync/sync.h>
 #include <c_api/vector_datamove/vector_datamove.h>
@@ -20,7 +21,7 @@
 
 namespace deep_ep {
 
-static constexpr int kNumWQEBBsPerSQESlot = 4;
+static constexpr int kNumWQEBBsPerSQESlot = asc::simt::urma_jetty<>::num_slots(2 * handle::kNumMaxSGEPairsPerSQE);
 
 template <int kNumExperts, int kNumRanks, int kNumMaxURMAEntries, int kNumMaxLocalCopies>
 struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
@@ -39,7 +40,11 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
 
     // SQE metadata
     // NOTES: only the physical SQE is for networking
-    int lsqe_counter, psqe_counter;
+    int lsqe_counter;
+    // One atomic reservation returns both the physical WQE ordinal and its compact WQEBB offset.
+    // The low 17 bits fit the full 65536-WQEBB range, including its exclusive end.
+    static constexpr uint32_t kOnePhysicalWQE = 1U << 17;
+    uint32_t sq_reservations;
     int lsqe_base_idx[kNumRanks];
 
     // Local copy status
@@ -48,8 +53,10 @@ struct alignas(kNumUbAlignmentBytes) DispatchUBLayout {
     int local_copy_dst_slot_idx[kNumMaxLocalCopies];
 
     // Jetty and peer metadata
-    handle::HcommJettyInfo jetty_info;
-    handle::HcommPeerInfo peer_info[kNumRanks];
+    asc::urma_jetty<>::work_queue jetty_info;
+    using simt_batch_state = asc::simt::urma_jetty<>::batch_state;
+    simt_batch_state jetty_batch_state;
+    asc::urma_jetty<>::peer_info::peer_entity peer_info[kNumRanks];
 };
 
 template <typename ub_layout_t, int kNumHiddenBytes, int kNumSFPacks, int kNumTopk,
@@ -96,6 +103,9 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void simt_persistent_worke
     const int num_hidden_bytes, const int num_metadata_bytes, const int num_token_bytes,
     const int num_tokens, const int vec_core_idx, const int rank_idx) {
     const auto error_status = layout::DeviceContext::get_error_status(*device_context);
+    // Each warp attaches to the SIMD queue and reserves a disjoint range for its variable-length WRITE.
+    const asc::simt::urma_jetty<> jetty(
+        &ub_layout->jetty_info, reinterpret_cast<__ubuf__ uint8_t*>(&ub_layout->jetty_batch_state));
     // Indices
     // TODO: try intrinsics
     // TODO: reshuffling, but also ensure coalescing
@@ -114,7 +124,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void simt_persistent_worke
     // Clean: < 1 us
     if (thread_idx == 0) {
         ub_layout->lsqe_counter = 0;
-        ub_layout->psqe_counter = 0;
+        ub_layout->sq_reservations = 0;
     }
     if constexpr (not kCachedMode) {
         if (thread_idx < kNumExperts)
@@ -297,21 +307,13 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void simt_persistent_worke
     if (thread_idx == 0)
         ub_layout->local_copy_ready = 1;
 
-    // Load descriptors while the scalar pipeline copies local payloads.
-    if (thread_idx < kNumRanks and thread_idx != rank_idx)
-        handle::HcommPeerInfo::load_peer_info(ub_layout->peer_info + thread_idx, device_context->scaleup_jetties,
-                              thread_idx < rank_idx ? thread_idx : thread_idx - 1, error_status);
-    if (warp_idx == 1 and kNumRanks > 1) {
-        handle::HcommJettyInfo::load_jetty_info(&ub_layout->jetty_info, device_context->scaleup_jetties, vec_core_idx,
-                                                lane_idx, error_status);
-        // Check SQ capacity before releasing other warps to write WQEBBs.
-        if (lane_idx == 0 and static_cast<uint64_t>(ub_layout->lsqe_counter) * kNumWQEBBsPerSQESlot > handle::kSQDepth)
-            record_error_and_trap_simt(error_status, layout::kSQCapacityExceeded);
+    using simt_peer_t = asc::simt::asccomm_peer<asc::COMM_PROTOCOL_UB_CTP>;
+    const auto channels = reinterpret_cast<GM_ADDR>(const_cast<__gm__ uint64_t*>(device_context->scaleup_jetties));
+    if (thread_idx < kNumRanks and thread_idx != rank_idx) {
+        simt_peer_t peer(ub_layout->peer_info + thread_idx, channels,
+                         thread_idx < rank_idx ? thread_idx : thread_idx - 1);
     }
     asc_syncthreads();
-    if (thread_idx == 0 and kNumRanks > 1 and
-        static_cast<uint32_t>(ub_layout->jetty_info.packed_head) % kSQEBBAlignment != 0)
-        record_error_and_trap_simt(error_status, layout::kSQAlignmentError);
 
     if constexpr (not kCachedMode) {
         // scatter rank counts to remote ranks
@@ -325,108 +327,68 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumThreads) void simt_persistent_worke
         }
     }
 
-    // Write SQEs
-    static constexpr int kNumWQEBBLanes = handle::kNumWQEBBBytes / sizeof(uint64_t);
-    static constexpr int kNumWriteHeaderLanes = sizeof(AscendC::HcommUrmaSqeCtx) / sizeof(uint64_t);
-    static constexpr int kNumSGEPairLanes = 2 * sizeof(AscendC::HcommUrmaSgeCtx) / sizeof(uint64_t);
+    const asc::simt::asccomm_coop_warp warp{};
     const int num_sqes = ub_layout->lsqe_counter;
-
     const int num_sqes_per_warp = math::ceil_div(num_sqes, kNumWarps);
     const int start_lsqe_idx = warp_idx * num_sqes_per_warp;
     const int end_lsqe_idx = math::min(start_lsqe_idx + num_sqes_per_warp, num_sqes);
-    for (int i = start_lsqe_idx; i < end_lsqe_idx; ++ i) {
-        // Allocate physical SQE
-        int psqe_idx = 0;
-        if (lane_idx == 0)
-            psqe_idx = asc_atomic_add(&ub_layout->psqe_counter, 1);
-        psqe_idx = simt::exchange(psqe_idx, 0);
-
-        // Now we need to know the SGEs' source and destination (rank and slot)
-        // Also, we use `entry_idx` to see whether the SGE is valid
-        EP_STATIC_ASSERT(kNumSGEPairsPerSQE <= warpSize);
+    uint32_t free_wqebbs = 0;
+    if (lane_idx == 0 && start_lsqe_idx < end_lsqe_idx) {
+        const uint32_t used = jetty.get_sq_pi() - jetty.get_sq_ci();
+        if (used > jetty.get_sq_depth() || jetty.get_cq_pi() - jetty.get_cq_ci() >= jetty.get_cq_depth())
+            record_error_and_trap_simt(error_status, layout::kSQCapacityExceeded);
+        free_wqebbs = jetty.get_sq_depth() - used;
+    }
+    for (int i = start_lsqe_idx; i < end_lsqe_idx; ++i) {
         int entry_idx = -1, dst_rank_idx = -1, dst_slot_idx = -1;
         if (lane_idx < kNumSGEPairsPerSQE) {
-            const auto global_sge_idx = psqe_idx * kNumSGEPairsPerSQE + lane_idx;
-            entry_idx = ub_layout->sgep_to_entry[global_sge_idx];
+            entry_idx = ub_layout->sgep_to_entry[i * kNumSGEPairsPerSQE + lane_idx];
             if (entry_idx >= 0) {
                 dst_rank_idx = ub_layout->dst_rank_idx[entry_idx];
                 dst_slot_idx = ub_layout->dst_slot_idx[entry_idx];
             }
         }
-
-        // Create SQE
-        // 48B header + 16B * 12 SGEs <= 4 x 64B WQEBBs
-        // Header uses 6 lanes
-        // SGE pair uses 4 lanes
-        // For example
-        // Lane 6/7: SGE 0, SGEP 0 token data (the token index is from lane 0)
-        //   - ptr = math::advance_ptr(x, token_idx * kHiddenBytes)
-        // Lane 8/9: SGE 1, SGEP 0 token meta (the token index is from lane 0)
-        //   - ptr = math::advance_ptr(metadata_send_buffer, token_idx * token_layout.get_num_bytes(true))
-        // Lane 10/11: SGE 2, SGEP 1 token data (the token index is from lane 1)
-        //   - ptr = math::advance_ptr(x, token_idx * kHiddenBytes)
-        // Lane 12/13: SGE 3, SGEP 1 token meta (the token index is from lane 1)
-        //   - ptr = math::advance_ptr(metadata_send_buffer, token_idx * token_layout.get_num_bytes(true))
-        // ...
-        EP_STATIC_ASSERT(kNumSGEPairsPerSQE == 6);
-        const auto num_sgeps = __reduce_add(entry_idx >= 0);
-        const auto num_sges = num_sgeps * 2;
-        const auto num_wqebbs = math::ceil_div(
-            static_cast<int>(sizeof(AscendC::HcommUrmaSqeCtx) + num_sges * sizeof(AscendC::HcommUrmaSgeCtx)),
-            handle::kNumWQEBBBytes);
-        const auto sqe_dst_rank_idx = simt::exchange(dst_rank_idx, 0);
-        const auto sqe_dst_slot_idx = simt::exchange(dst_slot_idx, 0);
-        const auto peer_info = ub_layout->peer_info + sqe_dst_rank_idx;
-        const auto peer_info_words = reinterpret_cast<__ubuf__ uint64_t*>(peer_info);
-        const auto sgep_idx = lane_idx < kNumWriteHeaderLanes ? 0 :
-            math::min((lane_idx - kNumWriteHeaderLanes) / kNumSGEPairLanes, kNumSGEPairsPerSQE - 1);
-        const auto sgep_entry_idx = simt::exchange(entry_idx, sgep_idx);
-
-        const auto slot_head =
-            static_cast<uint32_t>(ub_layout->jetty_info.packed_head) +
-            psqe_idx * kNumWQEBBsPerSQESlot;
-        const auto wqebb_head = slot_head + lane_idx / kNumWQEBBLanes;
-        const auto owner_bit = static_cast<uint64_t>((wqebb_head & handle::kSQDepth) == 0) << 31;
-        const auto sq_wqebb_idx = wqebb_head % handle::kSQDepth;
-
-        uint64_t sqe_word = 0;
-        if (lane_idx == 0) {
-            sqe_word = handle::kWriteSQEHeaderTemplate | owner_bit | static_cast<uint64_t>(sq_wqebb_idx);
-            // Request strong order and CQE for the last physical SQE.
-            if (psqe_idx + 1 == num_sqes)
-                sqe_word |= handle::kWriteSQEFinalFlags;
-        } else if (lane_idx < kNumWriteHeaderLanes) {
-            sqe_word = peer_info_words[lane_idx - 1];
-            if (lane_idx == 1)
-                sqe_word |= static_cast<uint64_t>(num_sges) << 24;  // num_sges
-            if (lane_idx == 5)
-                sqe_word += recv_buffer_offset + static_cast<uint64_t>(sqe_dst_slot_idx) * num_token_bytes;  // remote_addr
-        } else if (lane_idx < kNumWriteHeaderLanes + num_sgeps * kNumSGEPairLanes) {
-            const auto sgep_lane_idx = (lane_idx - kNumWriteHeaderLanes) % kNumSGEPairLanes;
-            const auto token_idx = vec_core_idx * kNumMaxTokensPerVecCore + sgep_entry_idx / kNumTopk;
-            if (sgep_lane_idx == 0) {
-                sqe_word = static_cast<uint64_t>(num_hidden_bytes);
-            } else if (sgep_lane_idx == 1) {
-                sqe_word = reinterpret_cast<uint64_t>(x) + static_cast<uint64_t>(token_idx) * num_hidden_bytes;
-            } else if (sgep_lane_idx == 2) {
-                sqe_word = static_cast<uint64_t>(num_metadata_bytes);
-            } else {
-                sqe_word = reinterpret_cast<uint64_t>(metadata_send_buffer) +
-                    static_cast<uint64_t>(token_idx) * num_metadata_bytes;
-            }
-        } else if (lane_idx >= num_wqebbs * kNumWQEBBLanes and lane_idx % kNumWQEBBLanes == 0) {
-            sqe_word = handle::kNopSQEHeaderTemplate | owner_bit | static_cast<uint64_t>(sq_wqebb_idx);
+        const auto pairs = __reduce_add(entry_idx >= 0);
+        const auto peer_rank = simt::exchange(dst_rank_idx, 0);
+        const auto dst_slot = simt::exchange(dst_slot_idx, 0);
+        const auto source_entry = simt::exchange(entry_idx, math::min(lane_idx / 2, kNumSGEPairsPerSQE - 1));
+        asc::simt::asccomm_sge sge{};
+        if (lane_idx < pairs * 2) {
+            const auto token = vec_core_idx * kNumMaxTokensPerVecCore + source_entry / kNumTopk;
+            sge.addr = lane_idx % 2 == 0 ?
+                reinterpret_cast<uint64_t>(x) + static_cast<uint64_t>(token) * num_hidden_bytes :
+                reinterpret_cast<uint64_t>(metadata_send_buffer) + static_cast<uint64_t>(token) * num_metadata_bytes;
+            sge.len = lane_idx % 2 == 0 ? num_hidden_bytes : num_metadata_bytes;
         }
-
-        // TODO: we can assume SQ depth is power of 2
-        // TODO: some of the expression can use i32
-        asc_stcg(
-            reinterpret_cast<__gm__ uint64_t*>(ub_layout->jetty_info.sq_base_addr) +
-                static_cast<uint64_t>(sq_wqebb_idx) * kNumWQEBBLanes + lane_idx % kNumWQEBBLanes,
-            sqe_word);
-
-        // TODO(Kexing): `syncthreads` and notify doorbell
-        // NOTES: if you do `syncthreads`, please make sure the `i` iteration count is same
+        auto* peer = ub_layout->peer_info + peer_rank;
+        const auto offset = recv_buffer_offset + static_cast<uint64_t>(dst_slot) * num_token_bytes;
+        if (offset > peer->remote_buffer_size or
+            static_cast<uint64_t>(pairs) * num_token_bytes > peer->remote_buffer_size - offset)
+            record_error_and_trap_simt(error_status, layout::kInvalidCommMetadata);
+        const auto dst = reinterpret_cast<GM_ADDR>(peer->remote_base_addr + offset);
+        // Bind the SDK peer to metadata initialized above, without reloading it for each WRITE.
+        const simt_peer_t sdk_peer(peer);
+        const uint32_t sge_count = static_cast<uint32_t>(pairs * 2);
+        const uint32_t stride = asc::simt::urma_jetty<>::num_slots(sge_count);
+        constexpr uint32_t one_wqe = ub_layout_t::kOnePhysicalWQE;
+        uint32_t reservation = 0;
+        if (lane_idx == 0) {
+            reservation = asc_atomic_add(&ub_layout->sq_reservations, one_wqe + stride);
+            if ((reservation % one_wqe) + stride > free_wqebbs)
+                record_error_and_trap_simt(error_status, layout::kSQCapacityExceeded);
+        }
+        reservation = simt::exchange(reservation, 0);
+        const uint32_t sq_offset = reservation % one_wqe;
+        // Only the last physical reservation uses the fenced, CQE-producing Jetty
+        // config. Other SQ-indexed WRITEs use the no-CQE default, regardless of warp order.
+        int32_t status;
+        if (reservation / one_wqe + 1U == static_cast<uint32_t>(num_sqes))
+            status = jetty.template write_nbi<asc::ASCCOMM_JETTY_DEFAULT_CFG>(
+                warp, jetty.get_sq_pi() + sq_offset, sdk_peer, dst, sge_count, sge);
+        else
+            status = jetty.write_nbi(warp, jetty.get_sq_pi() + sq_offset, sdk_peer, dst, sge_count, sge);
+        if (status != 0)
+            record_error_and_trap_simt(error_status, layout::kSQCapacityExceeded);
     }
 
     while (ub_layout->metadata_ready != 1)
@@ -608,6 +570,7 @@ __global__ __vector__ void dispatch_impl(
         (kNumMaxRemoteEntries + static_cast<int64_t>(kNumRanks - 1) * (kNumSGEPairsPerSQE - 1)) / kNumSGEPairsPerSQE));
     EP_STATIC_ASSERT(kNumMaxSQEs * kNumWQEBBsPerSQESlot <= static_cast<int64_t>(UINT16_MAX) + 1,
                      "Dispatch WQEBBs exceed the 16-bit SQ index range");
+    EP_STATIC_ASSERT(kNumMaxSQEs < (1U << 15), "Dispatch WQE count exceeds the reservation counter");
     // TODO: tune the best Jetty count
     EP_STATIC_ASSERT(kNumJetties == kNumVecCores and kNumJetties <= kNumMaxVecCores);
     EP_DEVICE_ASSERT(0 <= num_tokens and num_tokens <= kNumMaxTokensPerRank);
@@ -660,9 +623,21 @@ __global__ __vector__ void dispatch_impl(
         asc_mark_stamp<PIPE_S>(kTraceBarrierAfter);
 #endif
 
-    // Do notify, SQE writes and local copy pipeline using a SIMT persistent worker
-    handle::HcommJetty jetty(&ub_layout->jetty_info, nullptr, nullptr, vec_core_idx, error_status);
+    // SIMD initializes shared UB state before S-to-V handoff for SIMT attach.
+    auto jetty = [&]() __aicore__ {
+        if constexpr (kNumRanks > 1)
+            return asc::urma_jetty<>(&ub_layout->jetty_info, reinterpret_cast<GM_ADDR>(device_context->scaleup_jetties), vec_core_idx);
+        else
+            return nullptr;
+    }();
+    // The layout overlays raw UB; initialize once before the VF attaches.
+    // Explicit UB stores keep Bisheng from lowering memset to STI_IO on dav-3510.
+    auto& state = ub_layout->jetty_batch_state;
+    state.wqebb_count = 0;
+    state.last_offset = 0;
+    state.failed = 0;
 
+    // Do notify, SQE writes and local copy pipeline using a SIMT persistent worker
     {
         static constexpr int kNumThreads = 512;
         ub_layout->local_copy_ready = 0;
@@ -850,17 +825,12 @@ __global__ __vector__ void dispatch_impl(
     asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
 
-    // Wait until SIMT finishes routing and count reduction
-    // TODO: ring DB overlappingly
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
-    if constexpr (kNumRanks > 1)
-        EP_DEVICE_ASSERT(kNumMaxSQEs * kNumWQEBBsPerSQESlot <= handle::kSQDepth);
-    const auto num_sqes = ub_layout->lsqe_counter;
-    if (num_sqes > 0) {
-        jetty.advance_sq(num_sqes * kNumWQEBBsPerSQESlot);
-        EP_DEVICE_ASSERT(static_cast<uint32_t>(ub_layout->jetty_info.packed_head) % kSQEBBAlignment == 0);
-        jetty.ring_doorbell();
+    if constexpr (kNumRanks > 1) {
+        // Only the final physical WRITE requests a CQE for this published interval.
+        if (ub_layout->lsqe_counter > 0)
+            jetty.ring_doorbell(jetty.get_sq_pi() + (ub_layout->sq_reservations % ub_layout_t::kOnePhysicalWQE), 1U);
     }
 
     // benchmark only: wait for all urma traffic to measure URMA latency

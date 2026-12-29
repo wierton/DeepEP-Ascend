@@ -4,11 +4,15 @@
 
 #include <deep_ep/common/utils.hpp>
 #include <deep_ep/comm/bucket.hpp>
+#include <deep_ep/comm/sq_padding.hpp>
 #include <deep_ep/layout/ep/lb.hpp>
 #include <deep_ep/layout/ep/workspace.hpp>
 #include <deep_ep/layout/common/context.hpp>
 
 namespace deep_ep {
+
+inline constexpr asc::wqe_config kGradPadding{};
+inline constexpr asc::wqe_config kGradTailAck{.odr = 2U, .cqe = 1U};
 
 template <int kNumRanks,
           int kNumLocalExperts,
@@ -39,27 +43,61 @@ __global__ __vector__ void lb_reduce_grads_issue_impl(
     // Only use one SQ to avoid concurrent READs
     if (block_idx != 0)
         return;
-    handle::HcommJetty jetty(&ub.jetty_info, ub.ub_sqe,
-                             kNumRanks > 1 ? device_context->scaleup_jetties : nullptr, 0,
-                             error_status);
-    for (int dst_rank_idx = 0; dst_rank_idx < kNumRanks; ++ dst_rank_idx)
-        if (dst_rank_idx != rank_idx)
-            handle::HcommPeer(&ub.peer_infos[dst_rank_idx], device_context->scaleup_jetties, dst_rank_idx < rank_idx ? dst_rank_idx : dst_rank_idx - 1);
-    layout::EPWeightIterator<1, comm::kNumMaxReadBytes> iterator(ub, &weight, 0, 1);
-    while (iterator.next()) {
-        if (iterator.dst_rank_idx != rank_idx) {
-            const handle::HcommPeer peer(&ub.peer_infos[iterator.dst_rank_idx]);
-            jetty.template get<kNumTimeoutCycles, true>(peer, workspace, iterator.src_ptr, iterator.dst_ptr, iterator.num_chunk_bytes);
+    const auto channels = reinterpret_cast<GM_ADDR>(device_context->scaleup_jetties);
+    auto jetty = [&]() __aicore__ {
+        if constexpr (kNumRanks > 1) {
+            return asc::urma_jetty<>(&ub.jetty_info, channels, 0);
         } else {
+            return nullptr;
+        }
+    }();
+    if constexpr (kNumRanks > 1)
+        jetty.set_wqe_buff(ub.ub_sqe, EVENT_ID0);
+
+    layout::EPWeightIterator<1, comm::kNumMaxReadBytes> iterator(ub, &weight, 0, 1);
+    bool has_chunk = iterator.next();
+    while (has_chunk) {
+        if (iterator.dst_rank_idx == rank_idx) {
             // Retain local contributions for compatibility.
             asc_set_atomic_add_float();
             block_copy(static_cast<__gm__ uint8_t*>(iterator.dst_ptr), static_cast<__gm__ uint8_t*>(iterator.src_ptr),
                        iterator.num_chunk_bytes, 0, 1);
             asc_set_atomic_none();
+            has_chunk = iterator.next();
+        } else if constexpr (kNumRanks > 1) {
+            const int dst_rank = iterator.dst_rank_idx;
+            const asc::urma_jetty<>::peer_info peer(&ub.peer_info, channels, dst_rank - (dst_rank > rank_idx));
+            do {
+                // READ reduces the remote redundant gradient into the local original.
+                const auto offset = reinterpret_cast<uint64_t>(iterator.dst_ptr) - reinterpret_cast<uint64_t>(workspace);
+                EP_DEVICE_ASSERT(offset <= peer.entity->remote_buffer_size and
+                                 iterator.num_chunk_bytes <= peer.entity->remote_buffer_size - offset);
+                const auto src = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + offset);
+                EP_DEVICE_ASSERT(iterator.num_chunk_bytes % sizeof(float) == 0);
+                if (jetty.template read_reduce_nbi<float, asc::asccomm_reduce_op::SUM>(
+                        peer, reinterpret_cast<GM_ADDR>(iterator.src_ptr), src, iterator.num_chunk_bytes / sizeof(float)) != 0)
+                    record_error_and_trap(error_status, layout::kCQEError);
+                has_chunk = iterator.next();
+            } while (has_chunk and iterator.dst_rank_idx == dst_rank);
         }
     }
-    if constexpr (kNumRanks > 1)
-        jetty.template align_sq<kNumTimeoutCycles>();
+    if constexpr (kNumRanks > 1) {
+        // The READs are already published. Only the last padding WRITE requests a CQE.
+        const uint32_t head = jetty.get_sq_pi();
+        const uint32_t padding = (-head) & (kSQEBBAlignment - 1);
+        if (padding != 0) {
+            if ((head - jetty.get_sq_ci() > jetty.get_sq_depth() - padding or
+                 jetty.get_cq_pi() - jetty.get_cq_ci() >= jetty.get_cq_depth()) and
+                jetty.template drain<kNumTimeoutCycles>() != 0)
+                record_error_and_trap(error_status, layout::kCQEError);
+            // A local-only iteration may not have initialized a READ peer.
+            const asc::urma_jetty<>::peer_info padding_peer(&ub.peer_info, channels, 0);
+            for (uint32_t i = 0; i + 1 < padding; ++ i)
+                comm::pad_sq<kGradPadding>(ub.jetty_info, head + i, padding_peer.entity);
+            comm::pad_sq<kGradTailAck>(ub.jetty_info, head + padding - 1, padding_peer.entity);
+            jetty.ring_doorbell(head + padding, 1U);
+        }
+    }
 }
 
 }  // namespace deep_ep

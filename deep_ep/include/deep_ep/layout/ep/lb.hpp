@@ -4,7 +4,7 @@
 #include <deep_ep/layout/barrier.hpp>
 
 #ifdef __CCE__
-#include <deep_ep/comm/handle.hpp>
+#include <comm_api/aicore/asccomm_work_queue/asccomm_work_queue.h>
 #include <deep_ep/common/simt.hpp>
 #include <simt_api/device_sync_functions.h>
 #endif
@@ -25,14 +25,17 @@ static constexpr int kNumLBUbBytes = 64 * 1024;
 struct alignas(kNumUbAlignmentBytes) EPLBUBLayout {
     static constexpr int kNumBytes = kNumLBUbBytes;
     static constexpr int kNumMaxWarps = 32;
+    using peer_entity = asc::urma_jetty<>::peer_info::peer_entity;
+    using queue_info = asc::urma_jetty<>::work_queue;
     static constexpr int kNumMaxTasks =
-        (kNumBytes - math::align<int>(kNumMaxEPRanks * sizeof(handle::HcommPeerInfo) + sizeof(handle::HcommJettyInfo), kNumUbAlignmentBytes) -
-         handle::HcommJetty::kNumMaxSQEBytes - (kNumMaxWarps + 1) * sizeof(int)) / sizeof(EPLBTask);
+        (kNumBytes - math::align<int>(sizeof(peer_entity) + sizeof(queue_info), kNumUbAlignmentBytes) -
+         128 - (kNumMaxWarps + 1) * sizeof(int)) / sizeof(EPLBTask);
 
-    handle::HcommPeerInfo peer_infos[kNumMaxEPRanks];
-    handle::HcommJettyInfo jetty_info;
-    alignas(kNumUbAlignmentBytes) uint8_t ub_sqe[handle::HcommJetty::kNumMaxSQEBytes];
+    // Keep the SDK buffers off UB address zero. Only one peer is active per AIV.
     int warp_counts[kNumMaxWarps];
+    peer_entity peer_info;
+    queue_info jetty_info;
+    alignas(kNumUbAlignmentBytes) uint8_t ub_sqe[128];
     int num_tasks;
     EPLBTask tasks[kNumMaxTasks];
 

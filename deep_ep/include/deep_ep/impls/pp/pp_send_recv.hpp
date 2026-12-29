@@ -2,13 +2,13 @@
 
 #include <deep_ep/comm/barrier.hpp>
 #include <deep_ep/common/compiled.hpp>
-#include <deep_ep/comm/handle.hpp>
 #include <deep_ep/common/math.hpp>
 #include <deep_ep/common/utils.hpp>
 #include <deep_ep/layout/pp/workspace.hpp>
 #include <deep_ep/layout/common/context.hpp>
 
 #include <kernel_operator.h>
+#include <comm_api/aicore/asccomm_work_queue/asccomm_work_queue.h>
 
 namespace deep_ep {
 
@@ -74,20 +74,29 @@ __global__ __vector__ void pp_send_impl(__gm__ void* x, const int64_t num_x_byte
         // Initialize
         const auto dst_jetty_idx =
             dst_rank_idx < rank_idx ? dst_rank_idx : dst_rank_idx - 1;
-        __ubuf__ uint64_t ub_peer_info[sizeof(handle::HcommPeerInfo) / sizeof(uint64_t)];
-        const auto peer_info = reinterpret_cast<__ubuf__ handle::HcommPeerInfo*>(ub_peer_info);
-        const handle::HcommPeer peer(peer_info, device_context->scaleup_jetties, dst_jetty_idx);
-        alignas(8) __ubuf__ uint8_t ub_jetty_info[sizeof(handle::HcommJettyInfo)];
-        alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[handle::HcommJetty::kNumMaxSQEBytes];
-        handle::HcommJetty hcomm(
-            reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(ub_jetty_info), ub_sqe,
-            device_context->scaleup_jetties, dst_jetty_idx, error_status);
+        using peer_entity = asc::urma_jetty<>::peer_info::peer_entity;
+        using queue_info = asc::urma_jetty<>::work_queue;
+        alignas(peer_entity) __ubuf__ uint8_t peer_storage[sizeof(peer_entity)];
+        alignas(queue_info) __ubuf__ uint8_t queue_storage[sizeof(queue_info)];
+        alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t sqes[2 * 64];
+        auto* channels = reinterpret_cast<GM_ADDR>(device_context->scaleup_jetties);
+        const asc::urma_jetty<>::peer_info peer(reinterpret_cast<__ubuf__ peer_entity*>(peer_storage), channels, dst_jetty_idx);
+        asc::urma_jetty<> jetty(reinterpret_cast<__ubuf__ queue_info*>(queue_storage), channels, dst_jetty_idx);
+        jetty.set_wqe_buff(sqes, EVENT_ID0);
 
-        // Issue
-        hcomm.template put_with_notify<kNumTimeoutCycles>(
-            peer, workspace, local_recv_ptr, x, num_x_bytes,
-            &pp.arrival[local_idx_in_dst], static_cast<uint64_t>(send_count + 1));
-        hcomm.template drain<kNumTimeoutCycles>();
+        const auto dst_offset = reinterpret_cast<uint64_t>(local_recv_ptr) - reinterpret_cast<uint64_t>(workspace);
+        EP_DEVICE_ASSERT(dst_offset <= peer.entity->remote_buffer_size and
+                         num_x_bytes <= peer.entity->remote_buffer_size - dst_offset);
+        const auto dst = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + dst_offset);
+        // Publish the arrival sequence with the payload so the receiver can use it as the readiness marker.
+        const auto arrival_offset = reinterpret_cast<uint64_t>(&pp.arrival[local_idx_in_dst]) - reinterpret_cast<uint64_t>(workspace);
+        EP_DEVICE_ASSERT(arrival_offset <= peer.entity->remote_buffer_size and
+                         sizeof(int64_t) <= peer.entity->remote_buffer_size - arrival_offset);
+        const auto arrival = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + arrival_offset);
+        if (jetty.template write_with_notify_nbi<>(
+                peer, dst, static_cast<GM_ADDR>(x), num_x_bytes, arrival, static_cast<uint64_t>(send_count + 1)) != 0 or
+            jetty.template drain<kNumTimeoutCycles>() != 0)
+            record_error_and_trap(error_status, layout::kCQEError);
         AscendC::WriteGmByPassDCache(send_count_ptr, send_count + 1);
     }
 }
@@ -150,22 +159,26 @@ __global__ __vector__ void pp_recv_impl(__gm__ void* x, const int64_t num_x_byte
     if (block_idx == 0) {
         const auto src_jetty_idx =
             src_rank_idx < rank_idx ? src_rank_idx : src_rank_idx - 1;
-        __ubuf__ uint64_t ub_peer_info[sizeof(handle::HcommPeerInfo) / sizeof(uint64_t)];
-        const auto peer_info = reinterpret_cast<__ubuf__ handle::HcommPeerInfo*>(ub_peer_info);
-        const handle::HcommPeer peer(peer_info, device_context->scaleup_jetties, src_jetty_idx);
-        alignas(8) __ubuf__ uint8_t ub_jetty_info[sizeof(handle::HcommJettyInfo)];
-        alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[handle::HcommJetty::kNumMaxSQEBytes];
-        handle::HcommJetty hcomm(
-            reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(ub_jetty_info), ub_sqe,
-            device_context->scaleup_jetties, src_jetty_idx, error_status);
+        using peer_entity = asc::urma_jetty<>::peer_info::peer_entity;
+        using queue_info = asc::urma_jetty<>::work_queue;
+        alignas(peer_entity) __ubuf__ uint8_t peer_storage[sizeof(peer_entity)];
+        alignas(queue_info) __ubuf__ uint8_t queue_storage[sizeof(queue_info)];
+        alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t sqes[2 * 64];
+        auto* channels = reinterpret_cast<GM_ADDR>(device_context->scaleup_jetties);
+        const asc::urma_jetty<>::peer_info peer(reinterpret_cast<__ubuf__ peer_entity*>(peer_storage), channels, src_jetty_idx);
+        asc::urma_jetty<> jetty(reinterpret_cast<__ubuf__ queue_info*>(queue_storage), channels, src_jetty_idx);
+        jetty.set_wqe_buff(sqes, EVENT_ID0);
 
         AscendC::WriteGmByPassDCache(recv_count_ptr, recv_count + 1);
         AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
-        // TODO(HUAWEI): add an inline URMA write API to avoid reading the 8-byte credit value from GM.
-        hcomm.template put<kNumTimeoutCycles>(
-            peer, workspace,
-            &pp.release[local_idx_in_src], recv_count_ptr, sizeof(int64_t));
-        hcomm.template drain<kNumTimeoutCycles>();
+        // Inline the eight-byte credit so the NIC need not read recv_count_ptr back from GM.
+        const auto release_offset = reinterpret_cast<uint64_t>(&pp.release[local_idx_in_src]) - reinterpret_cast<uint64_t>(workspace);
+        EP_DEVICE_ASSERT(release_offset <= peer.entity->remote_buffer_size and
+                         sizeof(int64_t) <= peer.entity->remote_buffer_size - release_offset);
+        const auto release = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + release_offset);
+        if (jetty.template write_value_nbi<int64_t>(peer, release, recv_count + 1) != 0 or
+            jetty.template drain<kNumTimeoutCycles>() != 0)
+            record_error_and_trap(error_status, layout::kCQEError);
     }
 }
 #endif

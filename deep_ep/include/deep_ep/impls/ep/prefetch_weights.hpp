@@ -1,5 +1,7 @@
 #pragma once
 
+#include <comm_api/aicore/asccomm_work_queue/asccomm_work_queue.h>
+
 #include <simt_api/asc_simt.h>
 
 #include <deep_ep/common/utils.hpp>
@@ -39,26 +41,40 @@ __global__ __vector__ void lb_prefetch_weights_issue_impl(
     comm::scalar::barrier<kNumRanks, kNumRanks, kNumTimeoutCycles, false, false, true>(
         signals, *device_context, block_idx, rank_idx);
 
-    // One private queue per AIV.
-    handle::HcommJetty jetty(&ub.jetty_info, ub.ub_sqe,
-                             kNumRanks > 1 ? device_context->scaleup_jetties : nullptr, block_idx,
-                             error_status);
-    #pragma unroll 1
-    for (int dst_rank_idx = 0; dst_rank_idx < kNumRanks; ++ dst_rank_idx)
-        if (dst_rank_idx != rank_idx)
-            handle::HcommPeer(&ub.peer_infos[dst_rank_idx], device_context->scaleup_jetties, dst_rank_idx < rank_idx ? dst_rank_idx : dst_rank_idx - 1);
+    const auto channels = reinterpret_cast<GM_ADDR>(device_context->scaleup_jetties);
+    auto jetty = [&]() __aicore__ {
+        if constexpr (kNumRanks > 1) {
+            return asc::urma_jetty<>(&ub.jetty_info, channels, block_idx);
+        } else {
+            return nullptr;
+        }
+    }();
+    if constexpr (kNumRanks > 1)
+        jetty.set_wqe_buff(ub.ub_sqe, EVENT_ID0);
+
     layout::EPWeightIterator<kNumWeights, kNumWriteBytes> iterator(ub, weights.weights, block_idx, num_blocks);
-    while (iterator.next()) {
+    bool has_chunk = iterator.next();
+    while (has_chunk) {
         if (iterator.dst_rank_idx == rank_idx) {
             block_copy(static_cast<__gm__ uint8_t*>(iterator.src_ptr), static_cast<__gm__ uint8_t*>(iterator.dst_ptr),
                        iterator.num_chunk_bytes, 0, 1);
-        } else {
-            const handle::HcommPeer peer(&ub.peer_infos[iterator.dst_rank_idx]);
-            jetty.template put<kNumTimeoutCycles>(peer, workspace, iterator.dst_ptr, iterator.src_ptr, iterator.num_chunk_bytes);
+            has_chunk = iterator.next();
+        } else if constexpr (kNumRanks > 1) {
+            const int dst_rank = iterator.dst_rank_idx;
+            const asc::urma_jetty<>::peer_info peer(&ub.peer_info, channels, dst_rank - (dst_rank > rank_idx));
+            // Each remote chunk is published immediately on the AIV's queue.
+            do {
+                const auto offset = reinterpret_cast<uint64_t>(iterator.dst_ptr) - reinterpret_cast<uint64_t>(workspace);
+                EP_DEVICE_ASSERT(offset <= peer.entity->remote_buffer_size and
+                                 iterator.num_chunk_bytes <= peer.entity->remote_buffer_size - offset);
+                const auto dst = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + offset);
+                if (jetty.template write_nbi<>(peer, dst, reinterpret_cast<GM_ADDR>(iterator.src_ptr),
+                                               iterator.num_chunk_bytes) != 0)
+                    record_error_and_trap(error_status, layout::kCQEError);
+                has_chunk = iterator.next();
+            } while (has_chunk and iterator.dst_rank_idx == dst_rank);
         }
     }
-    if constexpr (kNumRanks > 1)
-        jetty.template align_sq<kNumTimeoutCycles>();
 }
 
 }  // namespace deep_ep
