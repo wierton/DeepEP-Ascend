@@ -261,12 +261,14 @@ __aicore__ __forceinline__ void barrier(
         constexpr auto kDrainUbOffset = alignof(jetty_info_t);
         static_assert(kDrainUbOffset + sizeof(jetty_info_t) <= 96);
         auto* info = reinterpret_cast<__ubuf__ jetty_info_t*>(kDrainUbOffset);
-        // Distribute scalar jetty drains across all AIVs.
+        // The constructor reloads both CQ cursors. With no pending completions,
+        // drain would only rewrite the tails and ring the CQ doorbell.
         if constexpr (kNumScaleupRanks > 1) {
             for (int jetty_idx = vec_core_idx; jetty_idx < kNumScaleupJetties; jetty_idx += kNumVecCores) {
                 asc::urma_jetty<> scaleup_jetty(
                     info, reinterpret_cast<GM_ADDR>(device_context.scaleup_jetties), jetty_idx);
-                if (scaleup_jetty.template drain<kNumTimeoutCycles>() != 0)
+                if (scaleup_jetty.get_cq_pi() != scaleup_jetty.get_cq_ci() and
+                    scaleup_jetty.template drain<kNumTimeoutCycles>() != 0)
                     record_error_and_trap(error_status, layout::kCQEError);
             }
         }
@@ -274,7 +276,8 @@ __aicore__ __forceinline__ void barrier(
             for (int jetty_idx = vec_core_idx; jetty_idx < kNumScaleoutJetties; jetty_idx += kNumVecCores) {
                 asc::urma_jetty<> scaleout_jetty(
                     info, reinterpret_cast<GM_ADDR>(device_context.scaleout_jetties), jetty_idx);
-                if (scaleout_jetty.template drain<kNumTimeoutCycles>() != 0)
+                if (scaleout_jetty.get_cq_pi() != scaleout_jetty.get_cq_ci() and
+                    scaleout_jetty.template drain<kNumTimeoutCycles>() != 0)
                     record_error_and_trap(error_status, layout::kCQEError);
             }
         }
