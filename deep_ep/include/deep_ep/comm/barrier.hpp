@@ -179,25 +179,44 @@ __aicore__ __forceinline__ void scaleout_barrier_wo_local_sync(
     if (scaleout_vec_core_idx >= num_scaleout_vec_cores or scaleout_vec_core_idx >= num_peers)
         return;
 
-    alignas(8) __ubuf__ uint8_t ub_jetty_info[sizeof(handle::HcommJettyInfo)];
-    alignas(8) __ubuf__ uint8_t ub_peer_info[sizeof(handle::HcommPeerInfo)];
-    alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[handle::HcommJetty::kNumMaxSQEBytes];
-    handle::HcommJetty jetty(reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(ub_jetty_info), ub_sqe,
-                             device_context.scaleout_jetties, scaleout_vec_core_idx, error_status);
+    using PeerEntity = asc::urma_jetty<>::peer_info::peer_entity;
+    using QueueInfo = asc::urma_jetty<>::work_queue;
+    alignas(QueueInfo) __ubuf__ uint8_t ub_jetty_info[sizeof(QueueInfo)];
+    alignas(PeerEntity) __ubuf__ uint8_t ub_peer_info[sizeof(PeerEntity)];
+    // SIMD staging requires two WQEBBs; this storage is not SIMT batch state.
+    alignas(kNumUbAlignmentBytes) __ubuf__ uint8_t ub_sqe[handle::kMinJettyStagingBytes];
+    auto* channels = reinterpret_cast<GM_ADDR>(device_context.scaleout_jetties);
+    asc::urma_jetty<> jetty(reinterpret_cast<__ubuf__ QueueInfo*>(ub_jetty_info), channels, scaleout_vec_core_idx);
+    // Keep the EVENT_ID0 pair from copy_sqe_to_sq: S -> MTE3 before copying, MTE3 -> S before UB reuse.
+    jetty.set_wqe_buff(ub_sqe, EVENT_ID0);
 
     for (int peer_idx = scaleout_vec_core_idx; peer_idx < num_peers; peer_idx += num_scaleout_vec_cores) {
         // The channel table keeps non-self peers in order; every peer owns one phase slot.
-        const handle::HcommPeer peer(reinterpret_cast<__ubuf__ handle::HcommPeerInfo*>(ub_peer_info),
-                                     device_context.scaleout_jetties, peer_idx);
-        jetty.template post_write<kNumTimeoutCycles, false, false, false, false, true, int64_t>(
-            peer, local_base, &signals.scaleout_barrier_slots[phase][scaleout_rank_idx].value,
-            nullptr, sizeof(epoch), nullptr, 0, kWaitCompletion, epoch);
+        const asc::urma_jetty<>::peer_info peer(reinterpret_cast<__ubuf__ PeerEntity*>(ub_peer_info), channels, peer_idx);
+        // HcommJetty::post_write used build_sqe to check the epoch range and translate the symmetric address.
+        // write_value_nbi takes a remote address, so the caller now performs both steps.
+        const auto offset = reinterpret_cast<uint64_t>(&signals.scaleout_barrier_slots[phase][scaleout_rank_idx].value)
+                          - reinterpret_cast<uint64_t>(local_base);
+        EP_DEVICE_ASSERT(offset <= peer.entity->remote_buffer_size and
+                         sizeof(epoch) <= peer.entity->remote_buffer_size - offset);
+        auto* dst = reinterpret_cast<GM_ADDR>(peer.entity->remote_base_addr + offset);
+        // As in post_write, inline the int64_t epoch and defer the doorbell until all peers are queued.
+        // false defers publication only. Previously kWaitCompletion also selected whether to request a CQE.
+        // On beta.3 every inline WRITE requests a CQE. kWaitCompletion still controls the drain below.
+        // A failed CQE during space reclamation now reaches the caller as a nonzero return value.
+        if (jetty.template write_value_nbi<int64_t, false>(peer, dst, epoch) != 0)
+            record_error_and_trap(error_status, layout::kCQEError);
     }
     jetty.ring_doorbell();
 
     // Before destroy, wait until this AIV's own writes have completed with CQEs.
-    if constexpr (kWaitCompletion)
-        jetty.template drain<kNumTimeoutCycles>();
+    if constexpr (kWaitCompletion) {
+        // HcommJetty::drain called poll_cq, which recorded kCQEError and trapped on a failed CQE.
+        // Jetty returns that failure to the caller. On beta.3 a timeout traps inside the SDK
+        // before DeepEP can record kCQEPollTimeout.
+        if (jetty.template drain<kNumTimeoutCycles>() != 0)
+            record_error_and_trap(error_status, layout::kCQEError);
+    }
 
     // Each worker waits only for the peers it wrote to, reading their phase slots.
     for (int peer_idx = scaleout_vec_core_idx; peer_idx < num_peers; peer_idx += num_scaleout_vec_cores) {
@@ -244,23 +263,36 @@ __aicore__ __forceinline__ void barrier(
         AscendC::SyncAll<true>();
 
     if constexpr (kDrainJetties) {
-        // Distribute scalar jetty drains across all AIVs.
+        using QueueInfo = asc::urma_jetty<>::work_queue;
+        // As before, drain borrows the start of UB while the caller's workspace is idle.
+        // Jetty treats address zero as null. On beta.3 the first aligned nonzero offset is 8
+        // and QueueInfo spans 88 bytes, so [8, 96) fits in three UB blocks without extra storage.
+        constexpr auto kDrainUbLimit = 3 * kNumUbAlignmentBytes;
+        constexpr auto kDrainUbOffset = alignof(QueueInfo);
+        constexpr auto kDrainUbEnd = kDrainUbOffset + sizeof(QueueInfo);  // Exclusive end.
+        static_assert(kDrainUbEnd <= kDrainUbLimit);
+        auto* info = reinterpret_cast<__ubuf__ QueueInfo*>(kDrainUbOffset);
+        // For both queue sets, the caller now records CQE failures returned by drain,
+        // as HcommJetty::poll_cq did internally.
+        // When CQ PI == CI, there are no completions to reclaim. On CANN 9.3.0-beta.3
+        // even an empty drain writes both tails and the CQ doorbell, then issues a DDR
+        // barrier. Skip only that drain; all AIVs must still join the sync below.
         if constexpr (kNumScaleupRanks > 1) {
             for (int jetty_idx = vec_core_idx; jetty_idx < kNumScaleupJetties; jetty_idx += kNumVecCores) {
-                handle::HcommJetty scaleup_jetty(
-                    reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(0),
-                    nullptr,
-                    device_context.scaleup_jetties, jetty_idx, error_status);
-                scaleup_jetty.template drain<kNumTimeoutCycles>();
+                asc::urma_jetty<> scaleup_jetty(
+                    info, reinterpret_cast<GM_ADDR>(device_context.scaleup_jetties), jetty_idx);
+                if (scaleup_jetty.get_cq_pi() != scaleup_jetty.get_cq_ci() and
+                    scaleup_jetty.template drain<kNumTimeoutCycles>() != 0)
+                    record_error_and_trap(error_status, layout::kCQEError);
             }
         }
         if constexpr (kNumScaleoutRanks > 1) {
             for (int jetty_idx = vec_core_idx; jetty_idx < kNumScaleoutJetties; jetty_idx += kNumVecCores) {
-                handle::HcommJetty scaleout_jetty(
-                    reinterpret_cast<__ubuf__ handle::HcommJettyInfo*>(0),
-                    nullptr,
-                    device_context.scaleout_jetties, jetty_idx, error_status);
-                scaleout_jetty.template drain<kNumTimeoutCycles>();
+                asc::urma_jetty<> scaleout_jetty(
+                    info, reinterpret_cast<GM_ADDR>(device_context.scaleout_jetties), jetty_idx);
+                if (scaleout_jetty.get_cq_pi() != scaleout_jetty.get_cq_ci() and
+                    scaleout_jetty.template drain<kNumTimeoutCycles>() != 0)
+                    record_error_and_trap(error_status, layout::kCQEError);
             }
         }
     }

@@ -73,10 +73,11 @@ inline auto runtime = deep_jit::LazyInit<Runtime>([]() { return std::make_shared
 
 inline void init_jit(const std::string& library_root_path) {
     const auto library_root = std::filesystem::absolute(library_root_path).lexically_normal();
-    const auto include_dir = library_root / "include";
-    const deep_jit::Config config(library_root, "EP", {}, {include_dir}, {"deep_ep/"});
-
-    jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>>([config] {
+    jit = deep_jit::LazyInit<deep_jit::Runtime<deep_jit::Ascend>>([library_root] {
+        // Resolve asccomm/asccomm_common.h before the SIMT headers fall back to legacy HCOMM types.
+        const auto asc_include = deep_jit::Ascend::find_ascend_toolkit().asc_devkit_include.parent_path();
+        const deep_jit::Config config(library_root, "EP", {},
+                                      {library_root / "include", asc_include / "comm_api/aicore"}, {"deep_ep/"});
         return std::make_shared<deep_jit::Runtime<deep_jit::Ascend>>(config);
     });
 }
